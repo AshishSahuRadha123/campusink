@@ -239,6 +239,47 @@ router.get('/all', protect, adminOnly, async (req, res) => {
   res.json(orders);
 });
 
+// Captain: Get delivery orders (Out for Delivery / Ready for Delivery / Delivery orders)
+router.get('/captain/orders', protect, async (req, res) => {
+  try {
+    if (!['captain', 'admin'].includes(String(req.user?.role || '').toLowerCase())) {
+      return res.status(403).json({ message: 'Captain access only' });
+    }
+
+    const deliveryFilter = {
+      $or: [
+        { deliveryType: 'Delivery' },
+        { status: { $in: ['Out for Delivery', 'Ready for Delivery'] } }
+      ]
+    };
+
+    const query =
+      req.user.role === 'captain' && req.user.phone
+        ? {
+            $and: [
+              deliveryFilter,
+              {
+                $or: [
+                  { riderPhone: req.user.phone },
+                  { riderPhone: '' },
+                  { riderPhone: null },
+                  { riderPhone: { $exists: false } }
+                ]
+              }
+            ]
+          }
+        : deliveryFilter;
+
+    const orders = await PrintOrder.find(query)
+      .populate('customer', 'name phone')
+      .sort({ createdAt: -1 });
+
+    res.json(orders);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 router.get('/rewards-ledger', protect, adminOnly, async (req, res) => {
   try {
     const users = await User.find({ role: 'customer' });
@@ -265,15 +306,22 @@ router.get('/rewards-ledger', protect, adminOnly, async (req, res) => {
   }
 });
 
-// Admin: Update Order Status (Including 'Out for Delivery' + Live Socket Event)
-router.patch('/:id/status', protect, adminOnly, async (req, res) => {
+// Admin or Captain: Update Order Status (Including 'Out for Delivery' & 'Completed' + Live Socket Event)
+router.patch('/:id/status', protect, async (req, res) => {
   try {
+    const role = String(req.user?.role || '').toLowerCase();
+    if (!['admin', 'captain'].includes(role)) {
+      return res.status(403).json({ message: 'Access denied: Admin or Captain required' });
+    }
+
     const { status, riderPhone } = req.body;
     const order = await PrintOrder.findById(req.params.id);
     if (!order) return res.status(404).json({ message: 'Order not found' });
 
     const wasAlreadyCompleted = order.status === 'Completed';
-    order.status = status;
+    if (status) {
+      order.status = status;
+    }
     if (riderPhone !== undefined) {
       order.riderPhone = String(riderPhone).trim();
     }
@@ -288,7 +336,7 @@ router.patch('/:id/status', protect, adminOnly, async (req, res) => {
       });
     }
 
-    if (status === 'Completed' && !wasAlreadyCompleted) {
+    if (order.status === 'Completed' && !wasAlreadyCompleted) {
       const student = await User.findById(order.customer);
       if (student) {
         const totalOrderPages = order.pages * order.copies;
