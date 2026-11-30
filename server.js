@@ -43,25 +43,27 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 app.use('/api/auth', authRoutes);
 app.use('/api/orders', orderRoutes);
 
-// --- ZEPTO-STYLE LIVE BIKE TRACKING SOCKET EVENTS ---
+// --- LIVE BIKE TRACKING SOCKET EVENTS ---
 io.on('connection', (socket) => {
   console.log(`Socket connected: ${socket.id}`);
 
-  // Customer aur Rider dono specific order room join karenge
+  // Customer, Admin aur Captain dono specific order room join karenge
   socket.on('joinOrderRoom', (orderId) => {
     if (!orderId) return;
     socket.join(`order_${orderId}`);
     console.log(`Socket ${socket.id} joined room order_${orderId}`);
   });
 
-  // Rider phone se live GPS coordinates aate hi customer ko broadcast + DB update
-  socket.on('riderLocationUpdate', async ({ orderId, lat, lng }) => {
+  // Captain phone se live GPS coordinates aate hi customer ko broadcast + DB update
+  socket.on('riderLocationUpdate', async ({ orderId, lat, lng, heading, speedKmh }) => {
     if (!orderId || lat == null || lng == null) return;
 
     const payload = {
       orderId,
       lat: Number(lat),
       lng: Number(lng),
+      heading: heading != null ? Number(heading) : undefined,
+      speedKmh: speedKmh != null ? Number(speedKmh) : 0,
       updatedAt: new Date()
     };
 
@@ -77,6 +79,23 @@ io.on('connection', (socket) => {
       });
     } catch (err) {
       console.error('Rider location DB update error:', err.message);
+    }
+  });
+
+  // Captain ya Admin se order status update aate hi us order room mein broadcast
+  socket.on('orderStatusUpdated', async ({ orderId, status }) => {
+    if (!orderId || !status) return;
+
+    io.to(`order_${orderId}`).emit('orderStatusUpdated', {
+      orderId,
+      status,
+      updatedAt: new Date()
+    });
+
+    try {
+      await PrintOrder.findByIdAndUpdate(orderId, { status });
+    } catch (err) {
+      console.error('Order status DB update error:', err.message);
     }
   });
 
