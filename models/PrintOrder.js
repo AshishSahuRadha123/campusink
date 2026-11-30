@@ -27,7 +27,10 @@ const printOrderSchema = new mongoose.Schema({
     lng: { type: Number, default: 72.8255 },
     updatedAt: { type: Date }
   },
+  riderName: { type: String, default: '' },
   riderPhone: { type: String, default: '' },
+  vehicleType: { type: String, default: 'Bike' },
+  vehicleNumber: { type: String, default: '' },
 
   status: {
     type: String,

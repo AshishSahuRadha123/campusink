@@ -512,5 +512,73 @@ router.patch('/:id', protect, async (req, res) => {
     res.status(500).json({ message: err.message });
   }
 });
+// Captain: Accept a delivery order (prevents double-accept & notifies customer)
+router.post('/:id/accept', protect, async (req, res) => {
+  try {
+    const role = String(req.user?.role || '').toLowerCase();
+    if (!['captain', 'admin'].includes(role)) {
+      return res.status(403).json({ message: 'Captain access only' });
+    }
+
+    const captainUser = await User.findById(req.user.id).select('name phone vehicleType vehicleNumber role');
+    if (!captainUser) {
+      return res.status(404).json({ message: 'Captain profile not found' });
+    }
+
+    const order = await PrintOrder.findById(req.params.id);
+    if (!order) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
+
+    const captainPhone = String(captainUser.phone || '').trim();
+    const alreadyAcceptedByOther =
+      order.riderPhone &&
+      captainPhone &&
+      String(order.riderPhone).trim() !== captainPhone &&
+      ['Out for Delivery', 'Completed'].includes(order.status);
+
+    if (alreadyAcceptedByOther) {
+      return res.status(409).json({
+        message: `Order already accepted by ${order.riderName || 'another captain'}.`,
+        order
+      });
+    }
+
+    order.status = order.status === 'Completed' ? 'Completed' : 'Out for Delivery';
+    order.riderName = captainUser.name || 'CampusInk Captain';
+    order.riderPhone = captainPhone;
+    order.vehicleType = captainUser.vehicleType || 'Bike';
+    order.vehicleNumber = captainUser.vehicleNumber || '';
+
+    await order.save();
+
+    const io = req.app.get('io');
+    if (io) {
+      const payload = {
+        orderId: order._id,
+        status: order.status,
+        riderName: order.riderName,
+        riderPhone: order.riderPhone,
+        vehicleType: order.vehicleType,
+        vehicleNumber: order.vehicleNumber
+      };
+      io.to(`order_${order._id}`).emit('orderAccepted', payload);
+      io.to(`order_${order._id}`).emit('orderStatusUpdated', {
+        orderId: order._id,
+        status: order.status,
+        riderName: order.riderName,
+        riderPhone: order.riderPhone
+      });
+      io.emit('captainOrderClaimed', payload);
+    }
+
+    res.json({
+      message: 'Order accepted successfully',
+      order
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
 
 module.exports = router;
