@@ -216,5 +216,112 @@ router.post('/captain/login', async (req, res) => {
     res.status(500).json({ message: err.message });
   }
 });
+// Step 1: Verify Email + Phone Number & generate reset code
+router.post('/forgot-password', async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const phone = String(req.body.phone || '').replace(/\D/g, '').slice(-10);
+
+    if (!email || !phone) {
+      return res.status(400).json({ message: 'Email aur registered phone number dono zaroori hain.' });
+    }
+
+    const user = await User.findOne({ email });
+    if (!user) {
+      return res.status(404).json({ message: 'Is email se koi account nahi mila.' });
+    }
+
+    const savedPhone = String(user.phone || '').replace(/\D/g, '').slice(-10);
+    if (!savedPhone || savedPhone !== phone) {
+      return res.status(400).json({ message: 'Phone number is email ke account se match nahi kar raha.' });
+    }
+
+    const otp = String(Math.floor(100000 + Math.random() * 900000));
+    user.resetOtp = otp;
+    user.resetOtpExpires = new Date(Date.now() + 10 * 60 * 1000); // 10 mins
+    await user.save();
+
+    // Optional: Agar Railway par EMAIL_USER aur EMAIL_PASS set hai toh email bhi bhej dega
+    let emailSent = false;
+    if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
+      try {
+        const nodemailer = require('nodemailer');
+        const transporter = nodemailer.createTransport({
+          service: 'gmail',
+          auth: {
+            user: process.env.EMAIL_USER,
+            pass: process.env.EMAIL_PASS
+          }
+        });
+        await transporter.sendMail({
+          from: `"CampusInk Xerox" <${process.env.EMAIL_USER}>`,
+          to: user.email,
+          subject: 'CampusInk Password Reset Code',
+          text: `Aapka CampusInk password reset code hai: ${otp} (10 minutes ke liye valid).`
+        });
+        emailSent = true;
+      } catch (mailErr) {
+        console.error('Reset email error:', mailErr.message);
+      }
+    }
+
+    res.json({
+      message: emailSent
+        ? 'Email aur phone verified! Reset code aapke email par bhej diya gaya hai.'
+        : 'Email aur registered phone number verified! Ab naya password set karein.',
+      emailSent,
+      // Jab SMTP configured na ho tab frontend ko direct code mil jaye taaki user atak na jaye
+      verificationCode: emailSent ? undefined : otp
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// Step 2: Reset Password using Email + Phone + Code
+router.post('/reset-password', async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const phone = String(req.body.phone || '').replace(/\D/g, '').slice(-10);
+    const code = String(req.body.code || '').trim();
+    const newPassword = String(req.body.newPassword || '');
+
+    if (!email || !phone || !newPassword) {
+      return res.status(400).json({ message: 'Saari details bharna zaroori hai.' });
+    }
+    if (newPassword.length < 6) {
+      return res.status(400).json({ message: 'Naya password kam se kam 6 characters ka hona chahiye.' });
+    }
+
+    const user = await User.findOne({ email });
+    if (!user) {
+      return res.status(404).json({ message: 'Account nahi mila.' });
+    }
+
+    const savedPhone = String(user.phone || '').replace(/\D/g, '').slice(-10);
+    if (!savedPhone || savedPhone !== phone) {
+      return res.status(400).json({ message: 'Registered phone number galat hai.' });
+    }
+
+    if (
+      !user.resetOtp ||
+      user.resetOtp !== code ||
+      !user.resetOtpExpires ||
+      user.resetOtpExpires < new Date()
+    ) {
+      return res.status(400).json({ message: 'Verification code galat ya expire ho gaya hai. Dobara try karein.' });
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    user.password = await bcrypt.hash(newPassword, salt);
+    user.resetOtp = '';
+    user.resetOtpExpires = null;
+    await user.save();
+
+    res.json({ message: 'Password successfully reset ho gaya! Ab naye password se login karein.' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
 
 module.exports = router;

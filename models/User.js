@@ -16,6 +16,8 @@ const userSchema = new mongoose.Schema({
   role: { type: String, enum: ['customer', 'admin', 'captain'], default: 'customer' },
   vehicleType: { type: String, default: '' },
   vehicleNumber: { type: String, default: '' },
+  resetOtp: { type: String, default: '' },
+  resetOtpExpires: { type: Date, default: null },
   referralCode: { type: String, unique: true },
   referredBy: { type: String, default: null },
   referralRewardClaimed: { type: Boolean, default: false },
