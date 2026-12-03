@@ -3,6 +3,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const PrintOrder = require('../models/PrintOrder');
+const FinancialRecord = require('../models/FinancialRecord');
 const User = require('../models/User');
 const { protect, adminOnly } = require('../middleware/authMiddleware');
 
@@ -41,6 +42,51 @@ const addDays = (days) => {
   return date;
 };
 
+// Helper: Save or update immutable financial record in MongoDB
+const upsertFinancialVault = async (orderDoc, extraFields = {}) => {
+  try {
+    if (!orderDoc?._id) return;
+    const populated =
+      orderDoc.customer && typeof orderDoc.customer === 'object' && orderDoc.customer.name
+        ? orderDoc
+        : await PrintOrder.findById(orderDoc._id).populate('customer', 'name phone');
+
+    const src = populated || orderDoc;
+    const pages = Math.max(1, Number(src.pages) || 1);
+    const copies = Math.max(1, Number(src.copies) || 1);
+    const totalPages = pages * copies;
+    const sheetsUsed = src.sides === 'Double' ? Math.ceil(pages / 2) * copies : totalPages;
+
+    await FinancialRecord.findOneAndUpdate(
+      { originalOrderId: String(src._id) },
+      {
+        originalOrderId: String(src._id),
+        studentName: src.customer?.name || extraFields.studentName || 'Student',
+        phone: src.customer?.phone || extraFields.phone || '',
+        documentName: src.documentName || 'Document',
+        pages,
+        copies,
+        totalPages,
+        sheetsUsed,
+        printType: src.printType || 'B&W',
+        sides: src.sides || 'Single',
+        deliveryType: src.deliveryType || 'Pickup',
+        deliveryCharge: src.deliveryType === 'Delivery' ? Number(src.deliveryCharge ?? 15) : 0,
+        paymentMode: src.paymentMode || 'UPI',
+        freePagesUsed: Number(src.freePagesUsed) || 0,
+        totalPrice: Number(src.totalPrice) || 0,
+        riderName: src.riderName || '',
+        status: src.status || 'Pending',
+        orderCreatedAt: src.createdAt || new Date(),
+        ...extraFields
+      },
+      { upsert: true, new: true }
+    );
+  } catch (err) {
+    console.error('Financial vault sync error:', err.message);
+  }
+};
+
 // Place Print Order (Customer file upload OR Admin counter online print order)
 router.post('/', protect, upload.single('documentFile'), async (req, res) => {
   try {
@@ -71,15 +117,18 @@ router.post('/', protect, upload.single('documentFile'), async (req, res) => {
     const cleanSides = sides === 'Double' ? 'Double' : 'Single';
     const cleanBinding = ['Spiral', 'Hard'].includes(binding) ? binding : 'None';
     const cleanDeliveryType = deliveryType === 'Delivery' ? 'Delivery' : 'Pickup';
-    const cleanDeliveryCharge = cleanDeliveryType === 'Delivery'
-      ? Math.max(0, Number(deliveryCharge) || 15)
-      : 0;
+    const cleanDeliveryCharge =
+      cleanDeliveryType === 'Delivery' ? Math.max(0, Number(deliveryCharge) || 15) : 0;
 
     let parsedDropLocation = { lat: 19.0664, lng: 72.8265 };
     if (dropLocation) {
       try {
         const rawDrop = typeof dropLocation === 'string' ? JSON.parse(dropLocation) : dropLocation;
-        if (rawDrop && Number.isFinite(Number(rawDrop.lat)) && Number.isFinite(Number(rawDrop.lng))) {
+        if (
+          rawDrop &&
+          Number.isFinite(Number(rawDrop.lat)) &&
+          Number.isFinite(Number(rawDrop.lng))
+        ) {
           parsedDropLocation = { lat: Number(rawDrop.lat), lng: Number(rawDrop.lng) };
         }
       } catch {
@@ -89,7 +138,6 @@ router.post('/', protect, upload.single('documentFile'), async (req, res) => {
 
     let targetCustomerId = req.user.id;
 
-    // Agar admin counter se kisi student ke naam par order banaya ja raha hai
     if (req.user.role === 'admin' && customerName) {
       let student = null;
       if (phone) {
@@ -104,9 +152,7 @@ router.post('/', protect, upload.single('documentFile'), async (req, res) => {
     }
 
     const baseUrl = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.get('host')}`;
-    const fileUrl = req.file
-      ? `${baseUrl}/uploads/${req.file.filename}`
-      : (bodyFileUrl || '');
+    const fileUrl = req.file ? `${baseUrl}/uploads/${req.file.filename}` : bodyFileUrl || '';
 
     if (!req.file && !documentName) {
       return res.status(400).json({ message: 'Please provide a document name or upload a file.' });
@@ -118,7 +164,9 @@ router.post('/', protect, upload.single('documentFile'), async (req, res) => {
 
     if (selectedRewardId && user) {
       if (cleanPrintType !== 'B&W') {
-        return res.status(400).json({ message: 'Free pages apply strictly to standard B&W prints only.' });
+        return res
+          .status(400)
+          .json({ message: 'Free pages apply strictly to standard B&W prints only.' });
       }
 
       const reward = user.rewards.id(selectedRewardId);
@@ -142,14 +190,16 @@ router.post('/', protect, upload.single('documentFile'), async (req, res) => {
     const bindingCharge = cleanBinding === 'Spiral' ? 25 : cleanBinding === 'Hard' ? 60 : 0;
     const calculatedPrice = payablePages * ratePerPage + bindingCharge + cleanDeliveryCharge;
     const finalPrice =
-      req.user.role === 'admin' && bodyTotalPrice !== undefined && !Number.isNaN(Number(bodyTotalPrice))
+      req.user.role === 'admin' &&
+      bodyTotalPrice !== undefined &&
+      !Number.isNaN(Number(bodyTotalPrice))
         ? Number(bodyTotalPrice)
         : calculatedPrice;
 
     const finalDocName =
       req.user.role === 'admin' && customerName
         ? `${documentName} (${customerName.trim()})`
-        : (documentName || req.file?.originalname);
+        : documentName || req.file?.originalname;
 
     const order = await PrintOrder.create({
       customer: targetCustomerId,
@@ -171,6 +221,18 @@ router.post('/', protect, upload.single('documentFile'), async (req, res) => {
       riderPhone: riderPhone || ''
     });
 
+    // Lock into Permanent Financial Vault immediately
+    await upsertFinancialVault(order, {
+      studentName: customerName?.trim() || user?.name || 'Student',
+      phone: phone?.trim() || user?.phone || ''
+    });
+
+    // Notify Admin Dashboard in real-time
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('newOrderCreated', { orderId: order._id, documentName: order.documentName });
+    }
+
     res.status(201).json(order);
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -191,17 +253,30 @@ router.post('/import-csv', protect, adminOnly, upload.single('file'), async (req
 
     const createdOrders = [];
     for (const row of rows) {
-      const docName = row['document'] || row['documentname'] || row['file'] || 'Imported_Document.pdf';
+      const docName =
+        row['document'] || row['documentname'] || row['file'] || 'Imported_Document.pdf';
       const pages = Math.max(1, Number(row['pages']) || 1);
       const copies = Math.max(1, Number(row['copies']) || 1);
-      const printType = String(row['type'] || row['printtype'] || 'B&W').toLowerCase().includes('color')
+      const printType = String(row['type'] || row['printtype'] || 'B&W')
+        .toLowerCase()
+        .includes('color')
         ? 'Color'
         : 'B&W';
-      const sides = String(row['sides'] || 'Single').toLowerCase().includes('double') ? 'Double' : 'Single';
-      const amount = Number(String(row['amount (inr)'] || row['amount'] || row['totalprice'] || '').replace(/[^\d.]/g, ''));
-      const computedAmount = Number.isFinite(amount) && amount >= 0
-        ? amount
-        : pages * copies * (printType === 'Color' ? 5 : 1);
+      const sides = String(row['sides'] || 'Single')
+        .toLowerCase()
+        .includes('double')
+        ? 'Double'
+        : 'Single';
+      const amount = Number(
+        String(row['amount (inr)'] || row['amount'] || row['totalprice'] || '').replace(
+          /[^\d.]/g,
+          ''
+        )
+      );
+      const computedAmount =
+        Number.isFinite(amount) && amount >= 0
+          ? amount
+          : pages * copies * (printType === 'Color' ? 5 : 1);
 
       const studentLabel = row['student name'] || row['studentname'] || row['name'] || '';
       const created = await PrintOrder.create({
@@ -214,9 +289,20 @@ router.post('/import-csv', protect, adminOnly, upload.single('file'), async (req
         sides,
         freePagesUsed: Number(row['free pages used'] || row['freepagesused'] || 0) || 0,
         totalPrice: computedAmount,
-        status: ['Pending', 'Printing', 'Ready for Pickup', 'Out for Delivery', 'Completed'].includes(row['status'])
+        status: [
+          'Pending',
+          'Printing',
+          'Ready for Pickup',
+          'Out for Delivery',
+          'Completed'
+        ].includes(row['status'])
           ? row['status']
           : 'Pending'
+      });
+
+      await upsertFinancialVault(created, {
+        studentName: studentLabel || 'CSV Import',
+        phone: row['phone'] || ''
       });
       createdOrders.push(created);
     }
@@ -236,10 +322,24 @@ router.get('/all', protect, adminOnly, async (req, res) => {
   const orders = await PrintOrder.find()
     .populate('customer', 'name email phone referralCode')
     .sort({ createdAt: -1 });
+
+  // Backfill any pre-existing orders into Permanent Financial Vault automatically
+  await Promise.all(orders.map((o) => upsertFinancialVault(o)));
+
   res.json(orders);
 });
 
-// Captain: Get delivery orders (Out for Delivery / Ready for Delivery / Delivery orders)
+// Admin: Get Permanent Financial Vault (Includes deleted orders' financial details!)
+router.get('/financial-vault', protect, adminOnly, async (req, res) => {
+  try {
+    const records = await FinancialRecord.find().sort({ orderCreatedAt: -1 });
+    res.json(records);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// Captain: Get delivery orders
 router.get('/captain/orders', protect, async (req, res) => {
   try {
     if (!['captain', 'admin'].includes(String(req.user?.role || '').toLowerCase())) {
@@ -306,7 +406,7 @@ router.get('/rewards-ledger', protect, adminOnly, async (req, res) => {
   }
 });
 
-// Admin or Captain: Update Order Status (Including 'Out for Delivery' & 'Completed' + Live Socket Event)
+// Admin or Captain: Update Order Status
 router.patch('/:id/status', protect, async (req, res) => {
   try {
     const role = String(req.user?.role || '').toLowerCase();
@@ -326,8 +426,8 @@ router.patch('/:id/status', protect, async (req, res) => {
       order.riderPhone = String(riderPhone).trim();
     }
     await order.save();
+    await upsertFinancialVault(order);
 
-    // Real-time status broadcast to tracking room
     const io = req.app.get('io');
     if (io) {
       io.to(`order_${order._id}`).emit('orderStatusUpdated', {
@@ -414,10 +514,10 @@ router.patch('/:id/status', protect, async (req, res) => {
   }
 });
 
-// Delete Print Order (Admin can delete any order; Customer can delete own order) & Uploaded File
+// Delete Print Order from Queue — Financial Record stays permanently saved in MongoDB!
 router.delete('/:id', protect, async (req, res) => {
   try {
-    const order = await PrintOrder.findById(req.params.id);
+    const order = await PrintOrder.findById(req.params.id).populate('customer', 'name phone');
     if (!order) {
       return res.status(404).json({ message: 'Order not found' });
     }
@@ -428,8 +528,16 @@ router.delete('/:id', protect, async (req, res) => {
     const isOwner = Boolean(currentUserId && orderOwnerId && currentUserId === orderOwnerId);
 
     if (!isAdmin && !isOwner) {
-      return res.status(403).json({ message: 'Access denied: you can only delete your own order' });
+      return res
+        .status(403)
+        .json({ message: 'Access denied: you can only delete your own order' });
     }
+
+    // Preserve complete financial details in Permanent FinancialRecord before removing order
+    await upsertFinancialVault(order, {
+      deletedFromQueue: true,
+      deletedAt: new Date()
+    });
 
     if (order.fileUrl) {
       const filePart = order.fileUrl.split('/uploads/')[1];
@@ -445,13 +553,16 @@ router.delete('/:id', protect, async (req, res) => {
     }
 
     await PrintOrder.findByIdAndDelete(req.params.id);
-    res.json({ message: 'Order deleted successfully', id: req.params.id });
+    res.json({
+      message: 'Order deleted from queue; financial details permanently preserved',
+      id: req.params.id
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
 });
 
-// Update Print Order details (Admin can update any order; Customer can update own order)
+// Update Print Order details
 router.patch('/:id', protect, async (req, res) => {
   try {
     const order = await PrintOrder.findById(req.params.id);
@@ -465,10 +576,21 @@ router.patch('/:id', protect, async (req, res) => {
     const isOwner = Boolean(currentUserId && orderOwnerId && currentUserId === orderOwnerId);
 
     if (!isAdmin && !isOwner) {
-      return res.status(403).json({ message: 'Access denied: you can only update your own order' });
+      return res
+        .status(403)
+        .json({ message: 'Access denied: you can only update your own order' });
     }
 
-    const { documentName, pages, copies, printType, sides, notes, deliveryType, deliveryAddress } = req.body;
+    const {
+      documentName,
+      pages,
+      copies,
+      printType,
+      sides,
+      notes,
+      deliveryType,
+      deliveryAddress
+    } = req.body;
 
     if (documentName !== undefined && String(documentName).trim()) {
       order.documentName = String(documentName).trim();
@@ -496,7 +618,6 @@ router.patch('/:id', protect, async (req, res) => {
       order.deliveryAddress = String(deliveryAddress).trim();
     }
 
-    // Recalculate payable price if not completed
     if (order.status !== 'Completed') {
       const totalBillablePages = order.pages * order.copies;
       const freePagesUsed = Math.min(Number(order.freePagesUsed) || 0, totalBillablePages);
@@ -507,12 +628,14 @@ router.patch('/:id', protect, async (req, res) => {
     }
 
     await order.save();
+    await upsertFinancialVault(order);
     res.json(order);
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
 });
-// Captain: Accept a delivery order (prevents double-accept & notifies customer)
+
+// Captain: Accept a delivery order
 router.post('/:id/accept', protect, async (req, res) => {
   try {
     const role = String(req.user?.role || '').toLowerCase();
@@ -520,7 +643,9 @@ router.post('/:id/accept', protect, async (req, res) => {
       return res.status(403).json({ message: 'Captain access only' });
     }
 
-    const captainUser = await User.findById(req.user.id).select('name phone vehicleType vehicleNumber role');
+    const captainUser = await User.findById(req.user.id).select(
+      'name phone vehicleType vehicleNumber role'
+    );
     if (!captainUser) {
       return res.status(404).json({ message: 'Captain profile not found' });
     }
@@ -551,6 +676,7 @@ router.post('/:id/accept', protect, async (req, res) => {
     order.vehicleNumber = captainUser.vehicleNumber || '';
 
     await order.save();
+    await upsertFinancialVault(order);
 
     const io = req.app.get('io');
     if (io) {
